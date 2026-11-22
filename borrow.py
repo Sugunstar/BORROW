@@ -10,7 +10,9 @@ No flags to remember: type /help for every command, its flags and what it does.
 """
 import ast, difflib, http.client, json, math, os, random, re, secrets, shlex, shutil, subprocess, sys, textwrap, threading, time
 import urllib.error, urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
 
 __version__ = "0.1.4"
 CONFIG_PATH = Path.home() / ".borrow.json"
@@ -123,6 +125,12 @@ COMMANDS = {
     "edit":    dict(desc="Ask the agent to edit files or perform tasks in your workspace",
                     usage="/edit <instructions>", mode="edit", needs="text",
                     flags=[F_TEMP, F_MAX], example="/edit fix the bug in utils.py"),
+    "plan":    dict(desc="Decompose a task into a multi-step plan and orchestrate execution with isolated contexts",
+                    usage="/plan <what to build or refactor>", mode="plan", needs="text_or_files",
+                    flags=[F_TEMP, F_MAX], example="/plan refactor auth to JWT and write tests"),
+    "autoplan": dict(desc="Toggle or view automatic task planning and decomposition for complex prompts",
+                     usage="/autoplan [on|off]", mode=None, needs=None, flags=[],
+                     example="/autoplan on"),
     "auto":    dict(desc="Toggle auto-approving edits and commands without asking",
                     usage="/auto", mode=None, needs=None, flags=[], example="/auto"),
     "diff":    dict(desc="Show git diff of all workspace changes made so far",
@@ -164,7 +172,7 @@ FLAG_DEST = {"-o": ("out", True), "-t": ("temp", True), "-m": ("max_tokens", Tru
 STATE = {"url": "", "key": "", "history": [], "piped": "", "auto_approve": False,
          "online": None, "model": "", "n_ctx": 0, "server_n_ctx": 0, "ctx_used": 0, "tps": 0, "thought": "",
          "tok_in": 0, "tok_out": 0, "session_enabled": True, "autocompact_enabled": True,
-         "context_limit": "MAX"}
+         "context_limit": "MAX", "autoplan_enabled": False}
 THINK_WORDS = ["Pondering", "Brewing", "Noodling", "Cogitating", "Mulling", "Percolating", "Untangling",
                "Conjuring", "Tinkering", "Ruminating", "Hatching", "Wrangling", "Simmering", "Scheming",
                "Musing", "Unraveling", "Distilling", "Deliberating", "Marinating", "Spelunking"]
@@ -377,6 +385,8 @@ def load_session():
                 STATE["context_limit"] = data["context_limit"]
             if "autocompact_enabled" in data:
                 STATE["autocompact_enabled"] = bool(data["autocompact_enabled"])
+            if "autoplan_enabled" in data:
+                STATE["autoplan_enabled"] = bool(data["autoplan_enabled"])
             if "session_enabled" in data:
                 STATE["session_enabled"] = bool(data["session_enabled"])
             if STATE.get("server_n_ctx") or STATE.get("context_limit") != "MAX":
@@ -399,6 +409,7 @@ def save_session():
             "ctx_used": STATE.get("ctx_used", 0),
             "session_enabled": STATE.get("session_enabled", True),
             "autocompact_enabled": STATE.get("autocompact_enabled", True),
+            "autoplan_enabled": STATE.get("autoplan_enabled", False),
             "context_limit": STATE.get("context_limit", "MAX"),
         }
         tmp = p.with_suffix(".tmp")
@@ -1528,35 +1539,58 @@ def prune_tool_outputs_if_needed(messages):
                 m["content"] = preview + "\n[... output shortened to save context ...]"
 
 
-def run_agent(prompt, auto_approve=False, max_turns=None, max_continues=MAX_CONTINUES):
+def run_agent(prompt, auto_approve=False, max_turns=None, max_continues=MAX_CONTINUES,
+              isolated=False, context_ledger=None, parent_goal=None, target_files=None,
+              update_history=True, return_details=False):
     """Autonomous agent loop supporting tool calling, file reading, editing, and commands."""
-    maybe_compact(extra_chars=len(prompt))
+    if not isolated:
+        maybe_compact(extra_chars=len(prompt))
     ws_tree = get_workspace_summary()
-    system_prompt = (
-        BASE + "\n\n"
-        "You are an autonomous pair-programming agent running in the user's terminal workspace (like Claude Code or agy).\n"
-        "You have tools to inspect files, make direct in-place edits, write new files, search, and run commands.\n\n"
-        "CRITICAL BEHAVIOR RULES:\n"
-        "1. ONLY use tools when the user's request requires interacting with files, code, or the terminal.\n"
-        "2. NEVER proactively call tools (such as list_directory, read_file, or write_file) for greetings (e.g. 'hi', 'hello'), general conversation, or conceptual questions. Just respond politely and ask how you can help.\n"
-        "3. NEVER create files or edit code unless the user explicitly requested you to build, change, or create something.\n"
-        "4. When the user DOES ask to modify, fix, or inspect code:\n"
-        "   - First read the file with `read_file` or search with `search_files`.\n"
-        "   - To modify existing code, use `edit_file` with the exact target text and replacement.\n"
-        "   - Only use `write_file` for brand new files or full rewrites.\n"
-        "   - Verify your work with `run_command` when appropriate.\n"
-        "   - Be concise and explain what you did when done.\n"
-        "5. STRUCTURED REASONING & DISCIPLINED ACTION:\n"
-        "   - Briefly outline your plan or reasoning before executing actions, especially when asked to plan or explore.\n"
-        "   - Execute purposeful tool calls to inspect, modify, and verify code without stalling or repeating completed actions.\n\n"
-        f"Workspace Directory: {Path.cwd()}\n"
-        f"Workspace Files:\n{ws_tree}\n"
-    )
-    messages = [
-        {"role": "system", "content": system_prompt},
-        *STATE["history"],
-        {"role": "user", "content": prompt}
-    ]
+
+    if isolated:
+        target_info = f"\nTarget Files For This Step: {', '.join(target_files)}" if target_files else ""
+        system_prompt = (
+            BASE + "\n\n"
+            "You are an autonomous pair-programming agent executing ONE focused sub-task of a multi-step plan.\n"
+            f"Overall Project Goal: {parent_goal or 'N/A'}\n"
+            f"Plan Progress / History So Far:\n{context_ledger or 'First step; none yet.'}\n\n"
+            "CRITICAL BEHAVIOR RULES:\n"
+            "1. Focus ONLY on your assigned sub-task. Complete it thoroughly, cleanly, and without scope creep.\n"
+            "2. Inspect relevant files with `read_file` or `search_files`, make surgical modifications with `edit_file` (or `write_file` for new files), and test your changes with `run_command`.\n"
+            "3. When you have completed the sub-task, provide a clear, concise summary of your actions and results.\n\n"
+            f"Workspace Directory: {Path.cwd()}\n"
+            f"Workspace Files:\n{ws_tree}{target_info}\n"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt}
+        ]
+    else:
+        system_prompt = (
+            BASE + "\n\n"
+            "You are an autonomous pair-programming agent running in the user's terminal workspace (like Claude Code or agy).\n"
+            "You have tools to inspect files, make direct in-place edits, write new files, search, and run commands.\n\n"
+            "CRITICAL BEHAVIOR RULES:\n"
+            "1. ONLY use tools when the user's request requires interacting with files, code, or the terminal.\n"
+            "2. NEVER proactively call tools (such as list_directory, read_file, or write_file) for greetings (e.g. 'hi', 'hello'), general conversation, or conceptual questions. Just respond politely and ask how you can help.\n"
+            "3. NEVER create files or edit code unless the user explicitly requested you to build, change, or create something.\n"
+            "4. When the user DOES ask to modify, fix, or inspect code:\n"
+            "   - First read the file with `read_file` or search with `search_files`.\n"
+            "   - To modify existing code, use `edit_file` with the exact target text and replacement.\n"
+            "   - Only use `write_file` for brand new files or full rewrites.\n"
+            "   - Verify your work with `run_command` when appropriate.\n"
+            "   - Be concise and explain what you did when done.\n"
+            "5. STRUCTURED REASONING & DISCIPLINED ACTION:\n"
+            "   - Briefly outline your plan or reasoning before executing actions, especially when asked to plan or explore.\n"
+            "   - Execute purposeful tool calls to inspect, modify, and verify code without stalling or repeating completed actions.\n\n"
+            f"Workspace Directory: {Path.cwd()}\n"
+            f"Workspace Files:\n{ws_tree}\n"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            *STATE["history"],
+            {"role": "user", "content": prompt}
+        ]
 
     turns = 0
     t0 = time.time()
@@ -1742,14 +1776,444 @@ def run_agent(prompt, auto_approve=False, max_turns=None, max_continues=MAX_CONT
         actions_str = ", ".join(executed_actions) if executed_actions else "none"
         final_text = f"Task completed. Executed actions: {actions_str}."
 
-    STATE["history"].append({"role": "user", "content": prompt})
-    STATE["history"].append({"role": "assistant", "content": final_text})
-    trim_history()
-    save_session()
+    if update_history:
+        STATE["history"].append({"role": "user", "content": prompt})
+        STATE["history"].append({"role": "assistant", "content": final_text})
+        trim_history()
+        save_session()
 
     if not failed:
         print_footer(t0, mode_label())
+    if return_details or isolated:
+        return final_text, not failed, executed_actions
     return final_text
+
+
+# ----------------------------------------------------------------------------- planning & orchestration
+DECOMPOSE_SYSTEM = (
+    "You are an expert software architect and technical lead. Your task is to analyze the user's high-level request "
+    "and decompose it into a crisp, minimal sequence of ordered sub-tasks for an autonomous coding agent.\n\n"
+    "CRITICAL RULES:\n"
+    "1. Keep sub-tasks focused, sequential, and independent where possible (typically 2 to 5 sub-tasks).\n"
+    "2. Each sub-task MUST specify:\n"
+    "   - 'id': integer step number starting at 1\n"
+    "   - 'title': concise title (under 10 words)\n"
+    "   - 'description': concrete, actionable instructions\n"
+    "   - 'files': list of relevant file paths\n"
+    "   - 'verification': shell command to test/verify this step (e.g. 'pytest tests/test_auth.py', or null if none)\n"
+    "3. Respond ONLY with a valid JSON object matching this schema, with no conversational filler:\n"
+    "{\n"
+    '  "goal": "High-level goal description",\n'
+    '  "subtasks": [\n'
+    '    {\n'
+    '      "id": 1,\n'
+    '      "title": "Short title",\n'
+    '      "description": "Specific coding or editing instructions",\n'
+    '      "files": ["path/to/file.py"],\n'
+    '      "verification": "command or null"\n'
+    '    }\n'
+    '  ]\n'
+    "}"
+)
+
+REPLAN_SYSTEM = (
+    "You are an expert technical lead recovering a failed software task. "
+    "A sub-task failed during execution or verification. Analyze the goal, what was already completed, "
+    "the failed sub-task, and the error output, and generate a revised list of REMAINING sub-tasks to complete the goal.\n\n"
+    "Respond ONLY with a valid JSON object matching this schema:\n"
+    "{\n"
+    '  "revised_subtasks": [\n'
+    '    {\n'
+    '      "id": 1,\n'
+    '      "title": "Short title",\n'
+    '      "description": "Actionable instructions to fix the error or continue",\n'
+    '      "files": ["path/to/file.py"],\n'
+    '      "verification": "command or null"\n'
+    '    }\n'
+    '  ]\n'
+    "}"
+)
+
+
+@dataclass
+class SubTask:
+    id: int
+    title: str
+    description: str
+    files: List[str] = field(default_factory=list)
+    verification: Optional[str] = None
+    status: str = "pending"  # "pending", "running", "completed", "failed", "skipped"
+    summary: Optional[str] = None
+    executed_actions: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+@dataclass
+class Plan:
+    goal: str
+    subtasks: List[SubTask] = field(default_factory=list)
+    raw_response: str = ""
+
+
+@dataclass
+class ExecutionLedger:
+    completed: List[Dict[str, Any]] = field(default_factory=list)
+    files_modified: Set[str] = field(default_factory=set)
+
+    def record(self, subtask: SubTask, summary: str, actions: List[str]):
+        self.completed.append({
+            "id": subtask.id,
+            "title": subtask.title,
+            "summary": summary,
+            "actions": actions,
+            "files": subtask.files,
+        })
+        for f in subtask.files:
+            self.files_modified.add(f)
+
+    def render(self) -> str:
+        if not self.completed:
+            return "No previous steps executed yet."
+        lines = ["Previous completed steps in this plan:"]
+        for item in self.completed:
+            files_str = f" (files: {', '.join(item['files'])})" if item['files'] else ""
+            lines.append(f"- Step {item['id']} ({item['title']}){files_str}: {item['summary']}")
+        if self.files_modified:
+            lines.append(f"Files modified so far: {', '.join(sorted(self.files_modified))}")
+        return "\n".join(lines)
+
+
+def parse_plan_json(raw: str, fallback_goal: str = "") -> Plan:
+    """Parse model output into a Plan object with robust fallback extraction."""
+    if not raw or not raw.strip():
+        goal = fallback_goal or "Accomplish task"
+        return Plan(goal=goal, subtasks=[SubTask(id=1, title=goal[:60], description=goal)])
+
+    text = raw.strip()
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    candidate = m.group(1) if m else text
+
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidate = candidate[start:end+1]
+
+    data = None
+    try:
+        data = json.loads(candidate)
+    except Exception:
+        cleaned = re.sub(r",\s*([\}\]])", r"\1", candidate)
+        try:
+            data = json.loads(cleaned)
+        except Exception:
+            pass
+
+    if isinstance(data, dict) and "subtasks" in data and isinstance(data["subtasks"], list):
+        goal = str(data.get("goal") or fallback_goal or "Accomplish task").strip()
+        subtasks = []
+        for i, item in enumerate(data["subtasks"], 1):
+            if isinstance(item, dict):
+                tid = int(item.get("id") or i)
+                title = str(item.get("title") or f"Step {tid}").strip()
+                desc = str(item.get("description") or item.get("instructions") or title).strip()
+                raw_files = item.get("files") or []
+                files = [str(f).strip() for f in raw_files if f] if isinstance(raw_files, list) else []
+                verif = str(item["verification"]).strip() if item.get("verification") else None
+                subtasks.append(SubTask(id=tid, title=title, description=desc, files=files, verification=verif))
+        if subtasks:
+            return Plan(goal=goal, subtasks=subtasks, raw_response=raw)
+
+    lines = raw.splitlines()
+    subtasks = []
+    step_pattern = re.compile(r"^(?:Step\s*)?(\d+)[\.\:\)]\s*(.+)$", re.IGNORECASE)
+    for line in lines:
+        sm = step_pattern.match(line.strip())
+        if sm:
+            tid = int(sm.group(1))
+            stitle = sm.group(2).strip()
+            subtasks.append(SubTask(id=tid, title=stitle[:60], description=stitle))
+
+    if subtasks:
+        return Plan(goal=fallback_goal or "Accomplish task", subtasks=subtasks, raw_response=raw)
+
+    goal = fallback_goal or "Accomplish task"
+    return Plan(goal=goal, subtasks=[SubTask(id=1, title=goal[:60], description=goal)], raw_response=raw)
+
+
+def parse_replan_json(raw: str, start_id: int = 2) -> List[SubTask]:
+    """Parse re-plan output into revised SubTasks."""
+    if not raw or not raw.strip():
+        return []
+
+    text = raw.strip()
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    candidate = m.group(1) if m else text
+
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidate = candidate[start:end+1]
+
+    data = None
+    try:
+        data = json.loads(candidate)
+    except Exception:
+        cleaned = re.sub(r",\s*([\}\]])", r"\1", candidate)
+        try:
+            data = json.loads(cleaned)
+        except Exception:
+            pass
+
+    items = []
+    if isinstance(data, dict):
+        items = data.get("revised_subtasks") or data.get("subtasks") or []
+
+    subtasks = []
+    if isinstance(items, list):
+        for i, item in enumerate(items, start_id):
+            if isinstance(item, dict):
+                tid = int(item.get("id") or i)
+                title = str(item.get("title") or f"Step {tid}").strip()
+                desc = str(item.get("description") or item.get("instructions") or title).strip()
+                raw_files = item.get("files") or []
+                files = [str(f).strip() for f in raw_files if f] if isinstance(raw_files, list) else []
+                verif = str(item["verification"]).strip() if item.get("verification") else None
+                subtasks.append(SubTask(id=tid, title=title, description=desc, files=files, verification=verif))
+    return subtasks
+
+
+def decompose_task(prompt: str, workspace_summary: Optional[str] = None) -> Plan:
+    """Decompose a high-level task into a structured Plan with sequential SubTasks."""
+    ws = workspace_summary or get_workspace_summary()
+    user_content = f"Workspace Directory: {Path.cwd()}\nWorkspace Files:\n{ws}\n\nTask to decompose:\n{prompt}"
+
+    res = stream_chat(
+        [
+            {"role": "system", "content": DECOMPOSE_SYSTEM},
+            {"role": "user", "content": user_content}
+        ],
+        temp=0.1,
+        max_tokens=2048,
+        silent=True,
+        status_label="Decomposing task into plan…"
+    )
+    raw = (res[0] or "").strip() if res else ""
+    return parse_plan_json(raw, fallback_goal=prompt)
+
+
+def replan_tasks(plan: Plan, failed_subtask: SubTask, error_trace: str, ledger: ExecutionLedger) -> List[SubTask]:
+    """Dynamically adjust the plan when a subtask fails verification or execution."""
+    prompt = (
+        f"Overall Goal: {plan.goal}\n\n"
+        f"Progress So Far:\n{ledger.render()}\n\n"
+        f"Failed Subtask #{failed_subtask.id}: {failed_subtask.title}\n"
+        f"Failed Instructions: {failed_subtask.description}\n"
+        f"Error Trace / Output:\n{error_trace[:2000]}\n\n"
+        "Generate a revised list of remaining sub-tasks (starting with fixing this issue, followed by remaining steps)."
+    )
+    res = stream_chat(
+        [
+            {"role": "system", "content": REPLAN_SYSTEM},
+            {"role": "user", "content": prompt}
+        ],
+        temp=0.1,
+        max_tokens=2048,
+        silent=True,
+        status_label="Re-planning remaining tasks…"
+    )
+    raw = (res[0] or "").strip() if res else ""
+    return parse_replan_json(raw, start_id=failed_subtask.id + 1)
+
+
+def render_plan_checklist(plan: Plan, current_id: Optional[int] = None):
+    """Render terminal checklist UI matching the BORROW style."""
+    print("\n" + bold(yellow("📋 Plan: ")) + bold(plan.goal) + dim(f" ({len(plan.subtasks)} steps)"))
+    for st in plan.subtasks:
+        files_info = f" {dim('(' + ', '.join(st.files) + ')')}" if st.files else ""
+        if st.status == "completed":
+            badge = green("  ✔ ")
+            title = green(st.title)
+        elif st.status == "failed":
+            badge = red("  ✖ ")
+            title = red(st.title)
+        elif st.status == "running" or st.id == current_id:
+            badge = yellow("  ⠋ ")
+            title = bold(yellow(st.title))
+        elif st.status == "skipped":
+            badge = dim("  ⊘ ")
+            title = dim(st.title)
+        else:
+            badge = dim("  ○ ")
+            title = dim(st.title)
+        print(f"{badge}{dim(str(st.id) + '. ')}{title}{files_info}")
+    print()
+
+
+def should_decompose(prompt: str) -> bool:
+    """Heuristic to decide if a chat prompt should be automatically decomposed."""
+    if not prompt or is_pure_greeting(prompt):
+        return False
+    p = prompt.lower().strip()
+    if len(p) < 40:
+        return False
+    if re.search(r"\b(?:step\s*1|phase\s*1|first\b.*\bthen\b|1[\.\)]\s+.*\b2[\.\)])", p):
+        return True
+    action_words = sum(1 for w in ["build", "create", "refactor", "implement", "add", "migrate", "rewrite"] if w in p)
+    verify_words = sum(1 for w in ["test", "tests", "pytest", "verify", "benchmark"] if w in p)
+    if action_words >= 2 or (action_words >= 1 and verify_words >= 1):
+        return True
+    file_mentions = len(re.findall(r"\b[\w-]+\.(?:py|js|ts|html|css|json|toml|rs|go)\b", p))
+    if file_mentions >= 2 and action_words >= 1:
+        return True
+    return False
+
+
+def run_orchestrator(prompt_or_plan, auto_approve=False):
+    """Orchestrate plan execution across isolated subtasks with dynamic re-planning."""
+    if not prompt_or_plan:
+        print(red("Error: /plan needs a description of what you want to build or do."))
+        return ""
+
+    if isinstance(prompt_or_plan, Plan):
+        plan = prompt_or_plan
+    else:
+        plan = decompose_task(prompt_or_plan)
+
+    if not plan or not plan.subtasks:
+        print(red("No plan could be formed. Falling back to direct agent."))
+        prompt_text = prompt_or_plan if isinstance(prompt_or_plan, str) else plan.goal
+        return run_agent(prompt_text, auto_approve=auto_approve)
+
+    ledger = ExecutionLedger()
+    render_plan_checklist(plan)
+
+    idx = 0
+    max_replans = 2
+    replans_done = 0
+    aborted = False
+
+    try:
+        while idx < len(plan.subtasks):
+            subtask = plan.subtasks[idx]
+            if subtask.status in ("completed", "skipped"):
+                idx += 1
+                continue
+
+            subtask.status = "running"
+            render_plan_checklist(plan, current_id=subtask.id)
+
+            final_text, success, actions = run_agent(
+                prompt=subtask.description,
+                auto_approve=auto_approve,
+                max_turns=8,
+                isolated=True,
+                context_ledger=ledger.render(),
+                parent_goal=plan.goal,
+                target_files=subtask.files,
+                update_history=False,
+                return_details=True
+            )
+
+            subtask.executed_actions = actions
+
+            verif_passed = True
+            verif_output = ""
+            if success and subtask.verification:
+                user_ok = True
+                if not auto_approve and not STATE.get("auto_approve"):
+                    user_ok = prompt_confirm(f"Run verification: `{subtask.verification}`?")
+                if user_ok:
+                    print(dim(f"  ● Verifying: {subtask.verification}"))
+                    code, out_err = run_capture(subtask.verification)
+                    verif_output = out_err
+                    if code != 0:
+                        verif_passed = False
+                        print(yellow(f"  ● Verification failed (exit code {code}). Attempting 1 corrective pass…"))
+                        retry_prompt = f"Verification command '{subtask.verification}' failed with exit code {code}:\n{verif_output[:2000]}\nPlease fix the code."
+                        retry_text, retry_ok, retry_acts = run_agent(
+                            prompt=retry_prompt,
+                            auto_approve=auto_approve,
+                            max_turns=4,
+                            isolated=True,
+                            context_ledger=ledger.render(),
+                            parent_goal=plan.goal,
+                            target_files=subtask.files,
+                            update_history=False,
+                            return_details=True
+                        )
+                        subtask.executed_actions.extend(retry_acts)
+                        code_retry, out_retry = run_capture(subtask.verification)
+                        if code_retry == 0:
+                            verif_passed = True
+                            print(green("  ● Verification passed on corrective retry."))
+                        else:
+                            verif_output = out_retry
+                else:
+                    print(dim("  (Skipped verification by user)"))
+
+            if success and verif_passed:
+                subtask.status = "completed"
+                subtask.summary = (final_text or "Step completed").strip()[:300]
+                ledger.record(subtask, subtask.summary, actions)
+                idx += 1
+            else:
+                subtask.status = "failed"
+                error_msg = verif_output if not verif_passed else (final_text or "Subtask execution failed")
+                subtask.error = error_msg
+
+                if replans_done < max_replans:
+                    replans_done += 1
+                    print(yellow(f"\n[Dynamic Re-planning triggered ({replans_done}/{max_replans}) due to failure in step {subtask.id}]"))
+                    revised = replan_tasks(plan, subtask, error_msg, ledger)
+                    if revised:
+                        plan.subtasks = plan.subtasks[:idx+1] + revised
+                        print(green(f"Plan revised with {len(revised)} new/updated step(s)."))
+                        render_plan_checklist(plan)
+                        idx += 1
+                        continue
+
+                print(red(f"Subtask {subtask.id} failed and could not be recovered. Aborting plan."))
+                for remaining in plan.subtasks[idx+1:]:
+                    remaining.status = "skipped"
+                aborted = True
+                break
+
+    except KeyboardInterrupt:
+        print(dim("\n[Orchestrator interrupted by user]"))
+        if idx < len(plan.subtasks):
+            plan.subtasks[idx].status = "failed"
+            for remaining in plan.subtasks[idx+1:]:
+                remaining.status = "skipped"
+        aborted = True
+
+    render_plan_checklist(plan)
+
+    status_str = "aborted" if aborted else f"completed ({len(ledger.completed)}/{len(plan.subtasks)} steps)"
+    summary_msg = f"Plan {status_str}.\n" + ledger.render()
+
+    orig_prompt = f"/plan {plan.goal}" if isinstance(prompt_or_plan, str) else plan.goal
+    STATE["history"].append({"role": "user", "content": orig_prompt})
+    STATE["history"].append({"role": "assistant", "content": summary_msg})
+    trim_history()
+    save_session()
+    return summary_msg
+
+
+def cmd_autoplan(rest):
+    v = rest.strip().lower()
+    if v in ("on", "true", "1", "yes"):
+        STATE["autoplan_enabled"] = True
+        save_session()
+        print("Automatic planning " + green("ENABLED"))
+    elif v in ("off", "false", "0", "no"):
+        STATE["autoplan_enabled"] = False
+        save_session()
+        print("Automatic planning " + dim("DISABLED"))
+    elif not v:
+        st = green("on") if STATE.get("autoplan_enabled") else dim("off")
+        print(f"Automatic planning is currently {st}. Use /autoplan on or /autoplan off.")
+    else:
+        raise UserError("Usage: /autoplan [on|off]")
 
 
 # ----------------------------------------------------------------------------- parsing
@@ -2144,6 +2608,14 @@ def handle(line, raise_errors=False):
                 cmd_diff()
             elif name == "revert":
                 cmd_revert(rest)
+            elif name == "plan":
+                args = parse_args(name, rest)
+                if not (args["text"] or args["files"] or STATE.get("piped")):
+                    raise UserError(f"/{name} needs instructions or @files. Try /help {name}")
+                content = build_content(args)
+                run_orchestrator(content, auto_approve=STATE.get("auto_approve"))
+            elif name == "autoplan":
+                cmd_autoplan(rest)
             elif name == "edit":
                 args = parse_args(name, rest)
                 run_agent(args["text"], auto_approve=STATE.get("auto_approve"))
@@ -2152,7 +2624,11 @@ def handle(line, raise_errors=False):
                 cmd_shell(args) if name == "shell" else cmd_generic(name, args)
         else:
             args = parse_args_chat(line)
-            run_agent(build_content(args), auto_approve=STATE.get("auto_approve"))
+            content = build_content(args)
+            if STATE.get("autoplan_enabled") and should_decompose(content):
+                run_orchestrator(content, auto_approve=STATE.get("auto_approve"))
+            else:
+                run_agent(content, auto_approve=STATE.get("auto_approve"))
     except UserError as e:
         if raise_errors:
             raise

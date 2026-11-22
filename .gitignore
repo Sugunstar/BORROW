@@ -45,6 +45,7 @@ htmlcov/
 .tox/
 .nox/
 model_validation/
+borrow_cli_tests/
 
 # QA test run reports, skills & agent testing kit
 qa_reports/

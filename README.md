@@ -190,6 +190,8 @@ Prefixing prompts with a command sends specialized system instructions:
 
 | Command | What it does | Flags |
 |---|---|---|
+| `/plan <instructions>` | Decompose a complex task into sequential sub-tasks and orchestrate with isolated contexts | `-t TEMP` `-m N` |
+| `/autoplan [on\|off]` | Toggle or view automatic task planning and decomposition for complex prompts | |
 | `/edit <instructions>` | Autonomous agent task: inspects, edits files, and runs verification | `-t TEMP` `-m N` |
 | `/auto` | Toggle auto-approving file edits and shell commands | |
 | `/diff` | Display `git diff` of uncommitted changes across workspace | |
