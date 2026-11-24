@@ -1,6 +1,6 @@
 # BORROW - Brain On Remote, Run On Workstation
 
-Autonomous terminal coding agent (**Claude Code & agy style**) powered by a self-hosted open coder model (**Qwen2.5-Coder / Qwen3-Coder**).
+Autonomous terminal coding agent (**Claude Code & agy style**) powered by a self-hosted open model (**Inkling 2 Mini by default; Qwen coder presets remain available**).
 The model runs for free on Kaggle's dual Tesla T4 GPUs and connects to your local workstation through a Cloudflare quick tunnel.
 
 No local GPU, no API subscription fees, and no closed-source vendor lock-in.
@@ -9,7 +9,7 @@ No local GPU, no API subscription fees, and no closed-source vendor lock-in.
  Your workstation (terminal)            Internet                     Kaggle notebook (2x T4 GPUs)
 ┌────────────────────────┐   HTTPS + API key   ┌────────────────┐    ┌───────────────────────────────┐
 │ borrow                 │ ──────────────────► │ Cloudflare     │───►│ llama-server (llama.cpp, CUDA)│
-│ (Autonomous Agent CLI) │ ◄────────────────── │ quick tunnel   │◄───│ Qwen2.5-Coder-32B / 30B MoE   │
+│ (Autonomous Agent CLI) │ ◄────────────────── │ quick tunnel   │◄───│ Inkling 2 Mini / Qwen coder    │
 └────────────────────────┘   streamed tokens   └────────────────┘    └───────────────────────────────┘
 ```
 
@@ -62,8 +62,7 @@ Speeds observed on my run (Kaggle 2x Tesla T4):
 
 1. Create a new Kaggle notebook and set **Accelerator: GPU T4 x2** and **Internet: On**.
 2. Paste the **entire** contents of `qwen_serv.py` into a single code cell and click **Run**.
-3. Setup fetches prebuilt CUDA-accelerated `llama-server` binaries and runs high-speed downloads, completing in **~3–5 minutes**.
-   *(Tip: Mounting the GGUF model as a Kaggle Dataset finishes setup in **~1–2 minutes**).*
+3. The cell downloads Inkling 2 Mini and a compatible prebuilt CUDA runtime automatically. The downloads run in parallel; startup time depends on Kaggle's download speed and model loading.
 4. Once ready, the cell prints a connection code:
 
    ```
@@ -122,7 +121,7 @@ Kaggle sessions are ephemeral. When you start a new Kaggle notebook session, run
 
 If no server is reachable, `borrow` first opens a **connect screen**: the BORROW logo and a panel that walks you through it. Press **Connect** (or Enter) to open your Kaggle notebook (asked once, change it later with `/notebook`), run `qwen_serv.py` there, then paste the connection code it prints. It connects on paste, shows **✔ Connected** and moves on. Esc skips the screen.
 
-Once connected, `borrow` opens a full-screen start page in yellow and black: the **BORROW** logo, a prompt box showing the agent mode, the connected **model** and its **context size**, key hints, a tip, and a status bar (connection, folder, version). After your first message the page clears and the conversation scrolls normally, with the same prompt box under each reply showing how full the context window is (for example `9.8K / 32K context (30%)`).
+Once connected, `borrow` opens a full-screen start page in pale lemon and charcoal: the centered **BORROW** logo, a prompt box showing the agent mode, the connected **model** and its **context size**, key hints, a tip, and a status bar (connection, folder, version). After your first message the page clears and the conversation scrolls normally, with the same prompt box under each reply showing how full the context window is (for example `9.8K / 32K context (30%)`).
 
 - **Interactive Autonomous Agent:** Simply type instructions in plain English (e.g. `refactor auth.py to use JWT` or `fix the failing pytest`).
 - Type **`/`** to open the interactive command dropdown menu. Filter by typing and navigate with arrow keys or Tab.
@@ -134,6 +133,33 @@ Once connected, `borrow` opens a full-screen start page in yellow and black: the
 - **Ctrl+C** stops current generation or running command, or clears the prompt; press it twice on an empty prompt to quit. **Ctrl+D** or `/exit` exits the agent.
 
 ## Autonomous Agent Workflows
+
+BORROW separates planning from execution. `/plan` always asks the model for a
+structured sequence of tasks; `/autoplan on` applies a lightweight heuristic to
+ordinary requests. Small requests can run directly through the agent loop.
+The [agent architecture](ARCHITECTURE.md) defines the planner, dependency
+scheduler, read-only Explorer and Verifier, Coder, context store, and resumable
+task store.
+
+For a planned request, the orchestrator assigns one ready task at a time to a
+focused worker. Tasks have explicit dependencies and acceptance criteria.
+The agent returns an explicit result (`completed`, `incomplete`, `interrupted`,
+or `error`) with its actions and explanation. The orchestrator then runs the
+task's verification command, asks the agent to correct changing failures, and
+replans corrective work when verification stalls. A repair must pass the
+original check before the failed task counts as recovered. Original pending
+tasks remain in the plan. Once all steps finish, a fresh review reads the produced files
+against the exact original request. Findings go back to the agent for correction
+and another review; repeated findings stop the cycle and mark the plan **needs
+work** even if every step claimed success. An explicit standard-library-only
+requirement also checks Python imports directly. An interruption or server
+error stops the plan and reports which tasks did not run. Progress is saved in
+`.borrow/active_plan.json`; repeating the same `/plan` request resumes it.
+
+Planned tasks and corrective passes have no fixed tool-turn limit. When the
+same tool calls return the same output twice, the agent stops before repeating
+them a third time. An unchanged verification failure also stalls correction;
+Ctrl+C remains available to interrupt execution.
 
 Like Claude Code and `agy`, `borrow` operates as a true autonomous software engineer:
 
@@ -160,13 +186,13 @@ Like Claude Code and `agy`, `borrow` operates as a true autonomous software engi
 - **Greeting & Intent Guard**: Conversational greetings (`hi`, `hello`, `who are you?`) are handled naturally without unprompted file creations or unsolicited directory scans.
 
 ### Live Visual Feedback
-- **Thinking line**: While the model works, one live line shows a shimmering `Thinking…` label, elapsed time, token count and a peek at the newest words of its reasoning. When it finishes thinking, the line collapses to a one-line summary, and `/think` prints the full reasoning:
+- **Remote signal line**: While the model works, a small traveling signal shows the current activity, elapsed time, and token count. When reasoning finishes, the line collapses to a short summary; `/think` still prints the full reasoning:
   ```
-  ⠋ Thinking… 3.4s · 182 tokens  …so the retry loop caps the delay at thirty seconds
-  ◇ Thought for 3.4s · 182 tokens
+  ╶━  Model working… 3.4s · 182 tokens
+  ⌁ Remote reasoning · 3.4s · 182 tokens
   ```
-- **Tool lines**: Each tool call shows as one line, e.g. `● Read borrow.py` or `● Run pytest -q`; while arguments stream in you see `⠋ Preparing write_file… 1.2s · 214 tokens`.
-- **Reply footer**: Every reply ends with `◆ Agent · <model> · 4.2s · 61 tok/s`.
+- **Tool lines**: Each tool call shows as one line, e.g. `● Read borrow.py` or `● Run pytest -q`; while arguments stream in you see `╶━  Preparing write_file… 1.2s · 214 tokens`.
+- **Reply footer**: Every reply ends with `⌁ Agent · <model> · 4.2s · 61 tok/s`.
 
 ## Talking to the model
 
@@ -288,7 +314,7 @@ export ASK_KEY=YOUR_SESSION_KEY
 `qwen_serv.py` includes built-in configurations at the top of the file:
 
 ```python
-MODEL_CHOICE = "auto"   # "auto" | "coder32b_dense" | "coder30b" | "coder14b_dense" | "qwen35_27b"
+MODEL_CHOICE = "inkling_mini"   # "inkling_mini" | "auto" | "coder32b_dense" | "coder30b" | ...
 THINKING     = True     # Enable reasoning tokens when supported
 ```
 
@@ -296,9 +322,12 @@ THINKING     = True     # Enable reasoning tokens when supported
 
 | Preset | Model | Context | Required VRAM | Characteristics |
 |---|---|---|---|---|
+| `inkling_mini` | Inkling 2 Mini (UD-Q4_K_M) | 32768 | 2 × T4 recommended | Uses a prebuilt CUDA 12 runtime with T4 support. |
 | `coder32b_dense` | Qwen2.5-Coder-32B-Instruct (Q4_K_M) | 32768 | ~26 GB | **Highest coding accuracy**: Best for complex multi-file agentic edits (~14–18 tok/s observed on my run). |
 | `coder30b` | Qwen3-Coder-30B-A3B-Instruct (Q4_K_M) | 32768 | ~26 GB | **Blazing fast MoE**: 3.3B active parameters (~58–68 tok/s observed on my run). Excellent responsiveness. |
 | `coder14b_dense` | Qwen2.5-Coder-14B-Instruct (Q4_K_M) | 32768 | ~12 GB | Balanced reasoning, fits on a single T4 GPU (~25–35 tok/s observed on my run). |
+
+Inkling 2 Mini downloads during the normal Kaggle run. The launcher uses an [Inkling-compatible prebuilt CUDA runtime](https://github.com/unslothai/llama.cpp/releases/tag/b12631-mix-acc0843), avoiding the long source compilation shown in older runs. Run the updated cell with GPU T4 x2 and reconnect using the code it prints. A first run may exceed five minutes if the network is slow.
 
 ## Limits and honest expectations
 

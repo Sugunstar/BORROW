@@ -42,6 +42,14 @@ def test_tool_edit_file_exact_replacement(tmp_path):
     assert f.read_text(encoding="utf-8") == "x = 10\ny = 42\n"
 
 
+def test_tool_edit_file_rejects_noop(tmp_path):
+    f = tmp_path / "code.py"
+    f.write_text("x = 10\n", encoding="utf-8")
+    result = borrow.tool_edit_file(str(f), target="x = 10", replacement="x = 10", auto_approve=True)
+    assert result.startswith("Error: no changes made")
+    assert f.read_text(encoding="utf-8") == "x = 10\n"
+
+
 def test_tool_edit_file_missing_target(tmp_path):
     f = tmp_path / "code.py"
     f.write_text("x = 10\n", encoding="utf-8")
@@ -216,7 +224,7 @@ def test_twelve_step_limit_printed(monkeypatch, capsys):
         return (f"step {step_count[0]}", "stop", [{
             "id": f"call_{step_count[0]}",
             "type": "function",
-            "function": {"name": "run_command", "arguments": '{"command": "echo step"}'}
+            "function": {"name": "run_command", "arguments": f'{{"command": "echo step {step_count[0]}"}}'}
         }])
 
     monkeypatch.setattr(borrow, "stream_chat", mock_stream_chat)
@@ -238,7 +246,7 @@ def test_agent_runs_beyond_twelve_steps_by_default(monkeypatch):
             return (f"step {step_count[0]}", "stop", [{
                 "id": f"call_{step_count[0]}",
                 "type": "function",
-                "function": {"name": "run_command", "arguments": '{"command": "echo step"}'}
+                "function": {"name": "run_command", "arguments": f'{{"command": "echo step {step_count[0]}"}}'}
             }])
         else:
             return ("Finished all steps", "stop", [])

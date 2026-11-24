@@ -105,6 +105,18 @@ def test_continuation_respects_max_continues_limit(monkeypatch):
     assert "Chunk 3..." in res
 
 
+def test_default_continuation_exceeds_old_limit(monkeypatch):
+    replies = iter([(f"Chunk {i}...", "length", []) for i in range(1, 5)] +
+                   [("Completed.", "stop", [])])
+    monkeypatch.setattr(borrow, "stream_chat", lambda *args, **kwargs: next(replies))
+
+    text, success, _ = borrow.run_agent("Write a long answer", isolated=True)
+
+    assert success is True
+    assert "Chunk 4..." in text
+    assert "Completed." in text
+
+
 # -----------------------------------------------------------------------------
 # 2. Tool-call ID consistency & multiple calls
 # -----------------------------------------------------------------------------
@@ -386,6 +398,25 @@ def test_max_turns_termination_without_assistant_text(monkeypatch):
     assert "Stopped: reached the 2-step limit before completing the task." in res
 
 
+def test_agent_details_report_step_limit_as_failure(monkeypatch):
+    monkeypatch.setattr(borrow, "stream_chat", lambda *args, **kwargs: (
+        "Still working", "stop", [{"id": "call_1", "type": "function",
+                                  "function": {"name": "run_command", "arguments": '{"command":"echo ok"}'}}]
+    ))
+    monkeypatch.setattr(borrow, "execute_tool", lambda *args, **kwargs: "done")
+    text, success, actions = borrow.run_agent("Do work", max_turns=1, isolated=True)
+    assert "Stopped" in text
+    assert success is False
+    assert actions
+
+
+def test_agent_details_report_unfinished_cutoff_as_failure(monkeypatch):
+    monkeypatch.setattr(borrow, "stream_chat", lambda *args, **kwargs: ("unfinished", "length", []))
+    text, success, _ = borrow.run_agent("Do work", max_continues=0, isolated=True)
+    assert "cut off" in text
+    assert success is False
+
+
 # -----------------------------------------------------------------------------
 # 6. Stream interruption & Network failures
 # -----------------------------------------------------------------------------
@@ -440,6 +471,48 @@ def test_repeating_failed_tool_loop_detected(monkeypatch):
     # Should stop after detecting repeating failure loop on turn 3
     assert call_count[0] == 3
     assert "Stopped: Detected repeating tool loop" in res
+
+
+def test_repeating_successful_command_stops_before_third_execution(monkeypatch):
+    calls = []
+
+    def mock_stream_chat(messages, *args, **kwargs):
+        return ("Running check", "stop", [{
+            "id": "call_new", "type": "function",
+            "function": {"name": "run_command", "arguments": '{"command": "pytest -q"}'}
+        }])
+
+    monkeypatch.setattr(borrow, "stream_chat", mock_stream_chat)
+    monkeypatch.setattr(borrow, "execute_tool", lambda *args, **kwargs: (
+        calls.append(1) or "Command: pytest -q\nExit code: 0\nOutput: 10 passed"
+    ))
+
+    result = borrow.run_agent("Fix tests", auto_approve=True)
+
+    assert len(calls) == 2
+    assert "Stopped: Detected repeating tool loop" in result
+
+
+def test_repeated_command_with_changed_output_can_continue(monkeypatch):
+    calls = []
+
+    def mock_stream_chat(messages, *args, **kwargs):
+        if len(calls) == 3:
+            return ("Finished", "stop", [])
+        return ("Running check", "stop", [{
+            "id": "call_new", "type": "function",
+            "function": {"name": "run_command", "arguments": '{"command": "pytest -q"}'}
+        }])
+
+    monkeypatch.setattr(borrow, "stream_chat", mock_stream_chat)
+    monkeypatch.setattr(borrow, "execute_tool", lambda *args, **kwargs: (
+        calls.append(1) or f"Exit code: 1\nFailure {len(calls)}"
+    ))
+
+    result = borrow.run_agent("Fix tests", auto_approve=True)
+
+    assert len(calls) == 3
+    assert result == "Finished"
 
 
 # -----------------------------------------------------------------------------

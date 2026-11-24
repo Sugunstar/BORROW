@@ -7,17 +7,18 @@ HOW TO USE
        - Accelerator: GPU T4 x2   (needed for 30B/32B coder models; one GPU runs smaller models)
        - Internet: On             (needs a phone-verified Kaggle account)
   2. Paste this ENTIRE file into ONE code cell and run it.
-  3. Setup takes ~3–5 min (installs prebuilt llama.cpp in ~1–2 min while downloading the model).
+  3. The launcher downloads the model and a compatible prebuilt CUDA runtime in parallel.
+     Startup time depends on network speed and model loading; no source build is needed for Inkling.
      When ready it prints the URL and key. Use them on your own computer (for example with `/connect <url> <key>` in `borrow`).
   4. The cell keeps running on purpose (it holds the server open). Stop the cell to shut down.
 
 Every step stops with a clear error and a log tail if it fails.
 """
-import glob, json, os, re, secrets, shutil, socket, subprocess, threading, time
+import glob, hashlib, json, os, re, secrets, shutil, socket, subprocess, tarfile, threading, time
 import requests
 
 # ----------------------------- settings you may edit -----------------------------
-MODEL_CHOICE   = "auto"           # "auto" (picks best coder model), "coder30b", "coder32b_dense", etc.
+MODEL_CHOICE   = "inkling_mini"   # "inkling_mini", "auto", "coder30b", etc.
 KV_CACHE_QUANT = "q4_0"           # "q4_0", "q8_0", or "f16". q4_0 cuts KV cache by 4x, fitting large context purely in VRAM
 THINKING       = True             # Enable reasoning tokens when supported to allow model planning
 USE_HF_TRANSFER = True            # False if network blips or hf-transfer hangs mid-download
@@ -25,6 +26,7 @@ PORT           = 8080
 UA             = {"User-Agent": "curl/8.5.0"}   # Cloudflare can reject python's default user agent
 
 PRESETS = {   # tried in this order (best first); min_vram_gb = total VRAM across all visible GPUs
+    "inkling_mini":   dict(repo="unsloth/Inkling-2-Mini-GGUF", quant="UD-Q4_K_M", ctx=32768, min_vram_gb=24),
     # Fast MoE Coder: 3B active parameters, ~40-60 tok/s on T4s, purpose-built for agentic coding and tools
     "coder30b":       dict(repo="unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", quant="Q4_K_M", ctx=65536, min_vram_gb=24),
     # Flagship dense coder: highest accuracy and code reasoning depth
@@ -35,6 +37,11 @@ PRESETS = {   # tried in this order (best first); min_vram_gb = total VRAM acros
     "coder14b_dense": dict(repo="unsloth/Qwen2.5-Coder-14B-Instruct-GGUF",   quant="Q4_K_M", ctx=65536, min_vram_gb=12),
     "qwen35_9b":      dict(repo="unsloth/Qwen3.5-9B-GGUF",                   quant="Q4_K_M", ctx=16384, min_vram_gb=10),
 }
+INKLING_RUNTIME_TAG = "b12631-mix-acc0843"
+INKLING_RUNTIME_ASSET = f"app-{INKLING_RUNTIME_TAG}-linux-x64-cuda12-older.tar.gz"
+INKLING_RUNTIME_SHA256 = "e48cb44b8b93c3f9af40aec18baf1b675dafe34b80fbfc3d00e66cc8b34ce524"
+INKLING_RUNTIME_URL = (f"https://github.com/unslothai/llama.cpp/releases/download/"
+                       f"{INKLING_RUNTIME_TAG}/{INKLING_RUNTIME_ASSET}")
 # ---------------------------------------------------------------------------------
 
 WORK = None          # chosen at runtime (needs lots of free disk)
@@ -167,6 +174,95 @@ def server_env(binary):
     return env
 
 
+def download_runtime_archive(path):
+    """Fetch the pinned Inkling-capable runtime during normal notebook startup."""
+    if os.path.isfile(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as existing:
+            for chunk in iter(lambda: existing.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() == INKLING_RUNTIME_SHA256:
+            return
+        print("  Cached CUDA runtime is incomplete; downloading a fresh copy.")
+    partial = path + ".part"
+    for attempt in range(2):
+        try:
+            with requests.get(INKLING_RUNTIME_URL, stream=True, timeout=(15, 60)) as response:
+                response.raise_for_status()
+                total = int(response.headers.get("content-length", 0))
+                received, last_report = 0, -1
+                digest = hashlib.sha256()
+                with open(partial, "wb") as output:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        output.write(chunk)
+                        digest.update(chunk)
+                        received += len(chunk)
+                        progress = received // (50 * 1024 * 1024)
+                        if progress > last_report:
+                            last_report = progress
+                            print(f"  CUDA runtime: {received / 1e6:.0f} MB"
+                                  + (f" / {total / 1e6:.0f} MB" if total else ""), flush=True)
+                if total and received != total:
+                    raise RuntimeError(f"Incomplete runtime download ({received}/{total} bytes)")
+                if digest.hexdigest() != INKLING_RUNTIME_SHA256:
+                    raise RuntimeError("CUDA runtime checksum did not match the published release")
+            os.replace(partial, path)
+            return
+        except Exception:
+            if os.path.exists(partial):
+                os.unlink(partial)
+            if attempt:
+                raise
+            print("  CUDA runtime download interrupted; retrying...", flush=True)
+
+
+def try_inkling_runtime():
+    """Use Unsloth's pinned CUDA 12 build with Inkling 2 support; never compile on startup."""
+    global SERVER_BIN
+    runtime_dir = f"{WORK}/inkling-llama-{INKLING_RUNTIME_TAG}"
+    for root in (runtime_dir,):
+        for binary in (f"{root}/build/bin/llama-server", f"{root}/llama-server"):
+            if os.path.isfile(binary):
+                ok, out = cuda_check(binary)
+                if ok:
+                    SERVER_BIN = binary
+                    print("Inkling-capable CUDA runtime already available.")
+                    return
+                print("  Cached runtime cannot see CUDA: " + out[-500:])
+    archive = f"{WORK}/{INKLING_RUNTIME_ASSET}"
+    print("Downloading Inkling-capable CUDA runtime (no source compilation)...", flush=True)
+    download_runtime_archive(archive)
+    os.makedirs(runtime_dir, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as bundle:
+        # The release is pinned, but reject paths that would escape our work directory.
+        runtime_root = os.path.realpath(runtime_dir)
+        for member in bundle.getmembers():
+            dest = os.path.realpath(os.path.join(runtime_dir, member.name))
+            if dest != runtime_root and not dest.startswith(runtime_root + os.sep):
+                raise RuntimeError(f"Unsafe path in runtime archive: {member.name}")
+            if member.issym() or member.islnk():
+                target = os.path.realpath(os.path.join(os.path.dirname(dest), member.linkname))
+                if target != runtime_root and not target.startswith(runtime_root + os.sep):
+                    raise RuntimeError(f"Unsafe link in runtime archive: {member.name}")
+        bundle.extractall(runtime_dir)
+    candidates = []
+    for root, _, files in os.walk(runtime_dir):
+        if "llama-server" in files:
+            candidates.append(os.path.join(root, "llama-server"))
+    for binary in sorted(candidates, key=lambda p: ("/build/bin/" not in p, len(p))):
+        os.chmod(binary, 0o755)
+        ok, out = cuda_check(binary)
+        if ok:
+            SERVER_BIN = binary
+            print(f"Inkling-capable CUDA runtime verified: {binary}")
+            return
+        print("  Runtime GPU check: " + out[-800:])
+    raise RuntimeError("The Inkling CUDA runtime downloaded but could not see the GPU. "
+                       "Check the GPU accelerator and CUDA driver; source compilation was skipped.")
+
+
 def try_prebuilt_llama():
     """Install llama.cpp's CUDA 12 build from conda-forge (~1-2 min) instead of compiling (~15 min).
     The GitHub release binaries are built on Ubuntu 24.04 and need glibc 2.39, which Kaggle lacks.
@@ -215,6 +311,9 @@ def gpu_mem_used_gb():
 
 def setup_llama_cpp(arch):
     global SERVER_BIN
+    if MODEL_CHOICE == "inkling_mini":
+        try_inkling_runtime()
+        return
     if SERVER_BIN and os.path.exists(SERVER_BIN):
         ok, out = cuda_check(SERVER_BIN)
         if ok:
@@ -398,13 +497,13 @@ def start_server(model_path, ctx, repo):
     print(f"Server ready. {vram:.1f} GB VRAM in use.", gpu_lines[-1] if gpu_lines else "")
 
 
-def test_chat(base, prompt="Write a Python one-liner that reverses a string."):
+def test_chat(base, prompt="Say ready."):
     t0 = time.time()
     r = requests.post(base + "/v1/chat/completions",
                       headers={"Authorization": f"Bearer {API_KEY}", **UA},
                       json={"messages": [{"role": "user", "content": prompt}],
-                            "max_tokens": 200, "temperature": 0.2,
-                            "top_p": 0.8, "top_k": 20}, timeout=300)
+                            "max_tokens": 32, "temperature": 0.2,
+                            "top_p": 0.8, "top_k": 20}, timeout=90)
     r.raise_for_status()
     j = r.json()
     print(j["choices"][0]["message"]["content"])
@@ -560,6 +659,7 @@ def main():
 
     # ---- TRY FIRST MODEL (already downloaded in parallel) ----
     model_loaded = False
+    first_failure = None
     if model_path_result[0]:
         try:
             print(f"[3/5] Starting server with {first_key}")
@@ -570,9 +670,14 @@ def main():
             raise
         except Exception as e:
             stop_server()
+            first_failure = e
             print(f"\nModel {first_key} failed to start: {e}")
     if model_error[0]:
+        first_failure = model_error[0]
         print(f"\nModel {first_key} download failed: {model_error[0]}")
+
+    if not model_loaded and MODEL_CHOICE != "auto":
+        raise RuntimeError(f"Selected model {first_key} failed: {first_failure}")
 
     # ---- FALLBACK: try remaining models sequentially ----
     if not model_loaded:
@@ -624,10 +729,11 @@ def main():
         stop_server()
 
 
-try:
-    main()
-except Exception as e:
-    stop_tunnel()
-    stop_server()
-    # print instead of re-raising: Jupyter's traceback printer can crash on chained errors
-    print(f"\nFAILED: {e}") 
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        stop_tunnel()
+        stop_server()
+        # print instead of re-raising: Jupyter's traceback printer can crash on chained errors
+        print(f"\nFAILED: {e}")

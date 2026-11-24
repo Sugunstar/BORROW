@@ -386,13 +386,11 @@ class TestPromptLook(unittest.TestCase):
         self.assertEqual(borrow.ctx_meter(50, 100), "━" * 5 + "─" * 5)
         self.assertEqual(borrow.ctx_meter(500, 100), "━" * 10)
 
-    def test_spinner_rotates_thinking_words(self):
-        s = borrow.Spinner("Thinking · step 2…")
-        seen = set()
-        for k in range(4):
-            s.t0 = borrow.time.time() - k * 2.5 - 0.1
-            seen.add(next(w for w in s.words if w in s.render(0)))
-        self.assertGreater(len(seen), 1)
+    def test_spinner_uses_signal_frames_and_stable_label(self):
+        s = borrow.Spinner("Model working · pass 2…")
+        frames = [s.render(k) for k in range(len(s.frames))]
+        self.assertTrue(all("Model working · pass 2…" in frame for frame in frames))
+        self.assertEqual(len(set(frames)), len(s.frames))
 
 
 if __name__ == "__main__":
