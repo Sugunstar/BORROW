@@ -63,6 +63,10 @@ tests/regressions/
 *.borrow_tmp
 *.log
 
+# Generated Kaggle E2E artifacts
+scripts/kaggle_e2e/e2e.py
+scripts/kaggle_e2e/kernel-metadata.json
+
 # IDEs & OS files
 .DS_Store
 Thumbs.db

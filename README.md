@@ -8,8 +8,8 @@ No local GPU, no API subscription fees, and no closed-source vendor lock-in.
 ```
  Your workstation (terminal)            Internet                     Kaggle notebook (2x T4 GPUs)
 ┌────────────────────────┐   HTTPS + API key   ┌────────────────┐    ┌───────────────────────────────┐
-│ borrow                 │ ──────────────────► │ Cloudflare     │───►│ llama-server (llama.cpp, CUDA)│
-│ (Autonomous Agent CLI) │ ◄────────────────── │ quick tunnel   │◄───│ Inkling 2 Mini / Qwen coder    │
+│ borrow                 │ ──────────────────► │ Cloudflare     │───►│ engine chosen by profile      │
+│ (Autonomous Agent CLI) │ ◄────────────────── │ quick tunnel   │◄───│ model chosen by profile       │
 └────────────────────────┘   streamed tokens   └────────────────┘    └───────────────────────────────┘
 ```
 
@@ -36,11 +36,11 @@ No local GPU, no API subscription fees, and no closed-source vendor lock-in.
 
 | File | Runs on | Purpose |
 |---|---|---|
-| `qwen_serv.py` | Kaggle notebook | Prebuilt CUDA `llama-server`, fast Hugging Face model downloads, starts OpenAI-compatible API server, and opens Cloudflare tunnel |
+| `borrow_serv.py` | Kaggle notebook | Drop-in profiles select engine + model; prepares runtime/model, starts an OpenAI-compatible API server, opens Cloudflare tunnel |
 | `borrow.py` + `pyproject.toml` | Your workstation | The `borrow` CLI: Autonomous agent loop, tool execution (read/edit/write/search/run), interactive colored diffs, live streaming spinners, command menu, and chat memory |
 
 Speeds observed on my run (Kaggle 2x Tesla T4):
-- **Qwen3-Coder-30B-A3B (MoE):** ~58–68 tokens/second (3.3B active parameters per token).
+- **Qwen3-Coder-30B-A3B (MoE):** ~58–68 tokens/second (3.3B active parameters per token; community llama.cpp result, not re-measured in the Strata tests).
 - **Qwen2.5-Coder-32B-Instruct (Dense):** ~14–18 tokens/second (highest accuracy on multi-file coding and subtle bugs).
 
 ## Requirements
@@ -61,7 +61,7 @@ Speeds observed on my run (Kaggle 2x Tesla T4):
 ### 1. Start the model on Kaggle
 
 1. Create a new Kaggle notebook and set **Accelerator: GPU T4 x2** and **Internet: On**.
-2. Paste the **entire** contents of `qwen_serv.py` into a single code cell and click **Run**.
+2. Paste the **entire** contents of `borrow_serv.py` into a single code cell and click **Run**.
 3. The cell downloads Inkling 2 Mini and a compatible prebuilt CUDA runtime automatically. The downloads run in parallel; startup time depends on Kaggle's download speed and model loading.
 4. Once ready, the cell prints a connection code:
 
@@ -115,11 +115,11 @@ Now you can chat with the agent or request code edits:
 
 ### 4. Next time
 
-Kaggle sessions are ephemeral. When you start a new Kaggle notebook session, run `qwen_serv.py` and run `/connect` with the newly generated URL and key.
+Kaggle sessions are ephemeral. When you start a new Kaggle notebook session, run `borrow_serv.py` and run `/connect` with the newly generated URL and key.
 
 ## Using the CLI
 
-If no server is reachable, `borrow` first opens a **connect screen**: the BORROW logo and a panel that walks you through it. Press **Connect** (or Enter) to open your Kaggle notebook (asked once, change it later with `/notebook`), run `qwen_serv.py` there, then paste the connection code it prints. It connects on paste, shows **✔ Connected** and moves on. Esc skips the screen.
+If no server is reachable, `borrow` first opens a **connect screen**: the BORROW logo and a panel that walks you through it. Press **Connect** (or Enter) to open your Kaggle notebook (asked once, change it later with `/notebook`), run `borrow_serv.py` there, then paste the connection code it prints. It connects on paste, shows **✔ Connected** and moves on. Esc skips the screen.
 
 Once connected, `borrow` opens a full-screen start page in pale lemon and charcoal: the centered **BORROW** logo, a prompt box showing the agent mode, the connected **model** and its **context size**, key hints, a tip, and a status bar (connection, folder, version). After your first message the page clears and the conversation scrolls normally, with the same prompt box under each reply showing how full the context window is (for example `9.8K / 32K context (30%)`).
 
@@ -309,25 +309,50 @@ export ASK_URL=https://your-tunnel.trycloudflare.com
 export ASK_KEY=YOUR_SESSION_KEY
 ```
 
-## Choosing a model
+## Choosing a profile
 
-`qwen_serv.py` includes built-in configurations at the top of the file:
+`borrow_serv.py` is engine- and model-agnostic. A profile picks both:
 
 ```python
-MODEL_CHOICE = "inkling_mini"   # "inkling_mini" | "auto" | "coder32b_dense" | "coder30b" | ...
-THINKING     = True     # Enable reasoning tokens when supported
+PROFILE = "inkling-mini"   # or "auto" to try every profile that fits VRAM
 ```
 
-*Note: Speeds below are observed on my run on Kaggle 2x Tesla T4.*
+Profiles live in `PROFILES` at the top of the file. To drop in a new model, add one
+`Profile(engine=..., model=..., ctx=..., min_vram_gb=...)`; no launcher changes needed.
+Select with `PROFILE` or `BORROW_PROFILE`; drop in external profiles via `BORROW_PROFILES_JSON`.
 
-| Preset | Model | Context | Required VRAM | Characteristics |
+| Profile | Engine | Model | Context | Required VRAM |
 |---|---|---|---|---|
-| `inkling_mini` | Inkling 2 Mini (UD-Q4_K_M) | 32768 | 2 × T4 recommended | Uses a prebuilt CUDA 12 runtime with T4 support. |
-| `coder32b_dense` | Qwen2.5-Coder-32B-Instruct (Q4_K_M) | 32768 | ~26 GB | **Highest coding accuracy**: Best for complex multi-file agentic edits (~14–18 tok/s observed on my run). |
-| `coder30b` | Qwen3-Coder-30B-A3B-Instruct (Q4_K_M) | 32768 | ~26 GB | **Blazing fast MoE**: 3.3B active parameters (~58–68 tok/s observed on my run). Excellent responsiveness. |
-| `coder14b_dense` | Qwen2.5-Coder-14B-Instruct (Q4_K_M) | 32768 | ~12 GB | Balanced reasoning, fits on a single T4 GPU (~25–35 tok/s observed on my run). |
+| `inkling-mini` | llamacpp | Inkling 2 Mini (UD-Q4_K_M) | 32768 | 2 × T4 recommended |
+| `inkling-mini-strata` | strata | Inkling 2 Mini SQ-10 | 32768 | 2 × T4 recommended |
+| `inkling-mini-sq15-strata` | strata | Inkling 2 Mini SQ-15 | 32768 | 16 GB |
+| `inkling-mini-sq20-strata` | strata | Inkling 2 Mini SQ-20 | 32768 | 24 GB |
+| `qwen-coder-32b` | llamacpp | Qwen2.5-Coder-32B (Q4_K_M) | 65536 | ~26 GB |
+| `qwen-coder-30b` | llamacpp | Qwen3-Coder-30B-A3B (Q4_K_M) | 65536 | ~26 GB |
+| `qwen-coder-14b` | llamacpp | Qwen2.5-Coder-14B (Q4_K_M) | 65536 | ~12 GB |
+| `qwen-flash-coder-strata` | strata | Qwen3.8-Flash-Next Coder IQ1_M | 32768 | 24 GB |
+| `qwen-flash-q2-strata` | strata | Qwen3.8-Flash-Next Q2_0 | 32768 | 24 GB |
+| `qwen-flash-iq2-xs-strata` | strata | Qwen3.8-Flash-Next IQ2_XS | 32768 | 24 GB |
+| `qwen36-35b-strata` | strata | Qwen3.6-35B-A3B UD-Q4_K_XL | 32768 | 24 GB |
 
-Inkling 2 Mini downloads during the normal Kaggle run. The launcher uses an [Inkling-compatible prebuilt CUDA runtime](https://github.com/unslothai/llama.cpp/releases/tag/b12631-mix-acc0843), avoiding the long source compilation shown in older runs. Run the updated cell with GPU T4 x2 and reconnect using the code it prints. A first run may exceed five minutes if the network is slow.
+Inkling 2 Mini on llama.cpp uses an [Inkling-compatible prebuilt CUDA runtime](https://github.com/unslothai/llama.cpp/releases/tag/b12631-mix-acc0843), avoiding source compilation. Strata installs from the official release and manages its own Cloudflare tunnel.
+
+For T4 testing, the Strata source defaults to [`Ninnix/sok`](https://github.com/Ninnix/sok): its Qwen3.8 Coder benchmark measured 27–33 tok/s on 2×T4 and validated OpenCode tool calls. It tracks upstream Strata, so the install is the official release; Inkling measured 17.9–20.2 tok/s here. Use `BORROW_STRATA_INSTALL_URL` to point at a patched fork's installer. First runs may exceed five minutes if the network is slow.
+
+### Tuned for 2×T4 (2×16 GB VRAM, ~31 GB RAM)
+
+| Profile | Context | Engine args | KV cost |
+|---|---:|---|---:|
+| `inkling-mini-128k` / `-200k` / `-256k` | 128K / 200K / 256K | `-b 512 -ub 128 -np 1` (256K: `-b 256 -ub 64`) | q4_0 KV, ~1.1 / 1.7 / 2.2 GB |
+| `inkling-mini-strata-128k` / `-200k` / `-256k` | 128K / 200K / 256K | `--vision off --parallel 1` | default KV, 2.2 / 3.4 / 4.4 GB |
+| `inkling-mini-sq15-strata-200k` / `sq20-...-200k` | 200K | same | default KV, 3.4 GB |
+| `inkling-mini-strata-32k-split` / `-200k-split` | 32K / 200K | `--gpu 0,1 --split-engine on --vision off --parallel 1` | default KV |
+| `qwen36-35b-strata-128k` / `-split` | 128K | `--vision off --parallel 1` / add `--gpu 0,1 --split-engine on` | default KV, ~5.9 GB |
+| `qwen-flash-coder-strata-64k` | 64K | `--vision off --parallel 1` | default KV, ~3 GB |
+
+Inkling FP8 KV is 16 KiB/token over its 8 global attention layers, so 256K is cheap. Qwen3.6 uses ~45 KB/token (10 full-attention layers), so 128K is the safe ceiling. Qwen3.8-Flash-Next Coder keeps 29.6 GB of experts in RAM; 64K is the stable ceiling on a 31 GB Kaggle box.
+
+KV stays at each engine's default: Strata picks FP8 on CUDA for Inkling, int8 elsewhere. No `q4_0`/`q8_0` overrides, so answers stay comparable. `engine_args` is part of a `Profile`, so any drop-in profile can carry its own tuning flags.
 
 ## Limits and honest expectations
 
@@ -346,17 +371,17 @@ Inkling 2 Mini downloads during the normal Kaggle run. The launcher uses an [Ink
 | Symptom | Resolution |
 |---|---|
 | `Not connected` in CLI | Run `/connect <url> <key>` using the output from your Kaggle notebook |
-| `HTTP 401 Unauthorized` | Invalid key. Copy the fresh `/connect` command printed at the end of `qwen_serv.py` |
-| `HTTP 530 / 1033` or tunnel drops | Kaggle cell timed out or notebook stopped. Re-run `qwen_serv.py` on Kaggle |
+| `HTTP 401 Unauthorized` | Invalid key. Copy the fresh `/connect` command printed at the end of `borrow_serv.py` |
+| `HTTP 530 / 1033` or tunnel drops | Kaggle cell timed out or notebook stopped. Re-run `borrow_serv.py` on Kaggle |
 | `No / dropdown menu` | Install prompt toolkit: `pip install prompt_toolkit` and ensure you are in a real terminal |
 | Python command blocks in agent | Commands that start daemon/web servers (like `flask run` or `python app.py`) will run until the 120s timeout unless stopped |
 
 ## Files and log locations
 
 **On Kaggle:**
-- Server log: `/tmp/qwen_server/server.log`
-- Tunnel log: `/tmp/qwen_server/tunnel.log`
-- Model files: `/tmp/qwen_server/models/`
+- Server log: `/tmp/borrow_server/server.log`
+- Tunnel log: `/tmp/borrow_server/tunnel.log`
+- Model files: `/tmp/borrow_server/models/`
 
 **On your workstation:**
 - Config: `~/.borrow.json`
