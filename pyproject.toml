@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "borrow"
 version = "0.1.6"
-description = "Claude-Code-style terminal for a self-hosted Qwen coder model (free GPU via Kaggle)"
+description = "Claude-Code-style terminal for self-hosted OpenAI-compatible inference (free GPU via Kaggle)"
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = ["prompt_toolkit>=3"]

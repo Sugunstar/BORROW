@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""borrow - a Claude-Code-style terminal for your self-hosted Qwen coder endpoint.
+"""borrow - a Claude-Code-style terminal for your self-hosted OpenAI-compatible endpoint.
 
 Start it:      borrow
 One-shot:      borrow /review @app.py       (pipe input in with a lone "-": git diff | borrow /review -)
@@ -25,7 +25,8 @@ HISTORY_PATH = Path.home() / ".borrow_history"
 SESSION_DIR = ".borrow"
 SESSION_FILE = "session.json"
 KAGGLE_DEFAULT = "https://www.kaggle.com/code"   # opened when no notebook is saved (see /notebook)
-SERVER_SCRIPT_URL = "https://raw.githubusercontent.com/Sugunstar/BORROW/main/qwen_serv.py"
+SERVER_SCRIPT_URL = "https://raw.githubusercontent.com/Sugunstar/BORROW/main/borrow_serv.py"
+SERVER_SCRIPT_FALLBACK_URL = "https://raw.githubusercontent.com/Sugunstar/BORROW/main/qwen_serv.py"
 UA = {"User-Agent": "curl/8.5.0"}
 MAX_FILE_CHARS = 60_000
 DEFAULT_MAX_TOKENS = 8192   # a full response needs far more than 2048 tokens
@@ -430,7 +431,7 @@ def health():
 
 
 def pretty_model(name):
-    """'/models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf' -> 'Qwen3-Coder-30B-A3B-Instruct'."""
+    """Strip path, shard and quantization suffixes from any engine's model id."""
     name = re.sub(r"\.gguf$", "", re.split(r"[\\/]", name)[-1], flags=re.I)
     name = re.sub(r"-\d{5}-of-\d{5}$", "", name)
     return re.sub(r"[-_.](UD-)?(I?Q\d\w*|BF16|F16|F32)$", "", name, flags=re.I) or name
@@ -443,7 +444,7 @@ def fetch_server_info():
     if not STATE["online"]:
         return
     headers = {"Authorization": "Bearer " + STATE["key"], **UA}
-    for path in ("/props", "/v1/models"):     # /props is llama-server's own; /v1/models is the OpenAI-style fallback
+    for path in ("/props", "/v1/models"):     # /props is optional engine-specific metadata; /v1/models is the common API
         try:
             with urllib.request.urlopen(urllib.request.Request(STATE["url"] + path, headers=headers), timeout=10) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
@@ -612,7 +613,7 @@ def stream_chat(messages, temp, max_tokens, top_p=0.8, top_k=20, repeat_penalty=
         return (None, "error", []) if tools is not None else (None, "error")
     except Exception as e:
         spinner.stop()
-        print(red(f"Request failed (is the Kaggle session still running? try /status): {e}"))
+        print(red(f"Request failed (is the inference server still running? try /status): {e}"))
         return (None, "error", []) if tools is not None else (None, "error")
 
 
@@ -2916,7 +2917,7 @@ TIPS = [("Type ", "@", " to attach a file, Tab completes the path"),
         ("Use ", "/review @file", " for a strict code review, most important issues first"),
         ("Use ", "/clear", " to start a fresh conversation and come back here"),
         ("Pipe input in from your shell: ", "git diff | borrow /review -", "")]
-CONNECT_TIP = ("Paste the ", "connection code", " that qwen_serv.py prints on Kaggle, or use /connect <url> <key>")
+CONNECT_TIP = ("Paste the ", "connection code", " printed by the Kaggle server, or use /connect <url> <key>")
 STYLE_RULES = {
     "screen": f"bg:{BG}",
     "box": f"bg:{PANEL} {TEXT}",
@@ -3012,12 +3013,18 @@ def open_notebook():
 
 
 def server_script():
-    """qwen_serv.py: the copy next to borrow.py (a git checkout), else the one on GitHub (pip installs only borrow.py)."""
-    local = Path(__file__).with_name("qwen_serv.py")
+    """borrow_serv.py: the copy next to borrow.py (a git checkout), else the one on GitHub (pip installs only borrow.py)."""
+    local = Path(__file__).with_name("borrow_serv.py")
     if local.is_file():
         return local.read_text(encoding="utf-8")
-    with urllib.request.urlopen(urllib.request.Request(SERVER_SCRIPT_URL, headers=UA), timeout=15) as r:
-        return r.read().decode("utf-8")
+    last_error = None
+    for url in (SERVER_SCRIPT_URL, SERVER_SCRIPT_FALLBACK_URL):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
+                return r.read().decode("utf-8")
+        except Exception as e:
+            last_error = e   # fall back to the pre-rename filename until it lands on main
+    raise last_error
 
 
 def to_clipboard(text):
@@ -3088,9 +3095,9 @@ def banner_fragments():
         def recopy(ev):
             if ev.event_type == MouseEventType.MOUSE_UP:
                 threading.Thread(target=copy_server_script, daemon=True).start()
-        step2 = ([("class:good", "✔ qwen_serv.py is on your clipboard."), ("class:muted", " Paste it into one code cell, press Run")]
-                 if copied else [("class:muted", f"{spin} Copying qwen_serv.py to your clipboard…")] if copied is None else
-                 [("class:muted", "Copy qwen_serv.py from "), ("class:key", "github.com/Sugunstar/BORROW"),
+        step2 = ([("class:good", "✔ borrow_serv.py is on your clipboard."), ("class:muted", " Paste it into one code cell, press Run")]
+                 if copied else [("class:muted", f"{spin} Copying borrow_serv.py to your clipboard…")] if copied is None else
+                 [("class:muted", "Copy borrow_serv.py from "), ("class:key", "github.com/Sugunstar/BORROW"),
                   ("class:muted", ", paste it into one code cell, press Run")])
         return [("class:warn bold", "◌ Start your server on Kaggle"), ("", "\n\n"),
                 ("class:muted", "1. Sidebar → Session options: "), ("class:key", "Accelerator GPU T4 x2"),
@@ -3415,7 +3422,7 @@ def repl():
     if fancy:
         threading.Thread(target=fetch_server_info, daemon=True).start()
     else:
-        print(bold("borrow") + dim("  Qwen coder CLI   type / for commands, @ to attach files, /help for details"))
+        print(bold("borrow") + dim("  coding CLI   type / for commands, @ to attach files, /help for details"))
         if not STATE["url"]:
             print(red("Not connected yet. Type /connect <url> <key>  (or set ASK_URL and ASK_KEY)."))
         elif not health():
